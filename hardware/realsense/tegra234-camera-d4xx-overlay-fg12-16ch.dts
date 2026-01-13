@@ -198,16 +198,6 @@
 					};
 				};
 
-				//gpio@2200000 {
-				//	cam0-pwdn {
-				//		gpio-hog;
-				//		output-high;
-				//		status = "okay";
-				//		gpios = <CAM0_PWDN GPIO_ACTIVE_HIGH>;
-				//		label = "cam0-pwdn";
-				//	};
-				//};
-
 				i2c@3180000 {
 					clock-frequency = <100000>;
 					tca9546@70 {
