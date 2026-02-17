@@ -1,0 +1,309 @@
+From b501ee1c9183f4d9af27a1f1ec427277b72aa52b Mon Sep 17 00:00:00 2001
+From: Your Name <you@example.com>
+Date: Tue, 17 Feb 2026 13:21:33 +0200
+Subject: [PATCH] Allow sudo rmmod d4xx && sudo modprobe d4xx to recover
+ streaming without resets
+
+---
+ drivers/media/i2c/d4xx.c | 178 +++++++++++++++++++++++++++++++++------
+ 1 file changed, 150 insertions(+), 28 deletions(-)
+
+diff --git a/drivers/media/i2c/d4xx.c b/drivers/media/i2c/d4xx.c
+index d4bb95f7..ef768675 100644
+--- a/drivers/media/i2c/d4xx.c
++++ b/drivers/media/i2c/d4xx.c
+@@ -488,6 +488,10 @@ struct ds5 {
+ 	int aggregated;
+ 	u16 fw_version;
+ 	u16 fw_build;
++	bool removing;   /* PATCH: set to true during module removal */
++	bool own_ser_i2c;  /* PATCH: we created the serializer client */
++	bool own_dser_i2c; /* PATCH: we created the deserializer client */
++
+ #ifdef CONFIG_VIDEO_D4XX_SERDES
+ 	struct gmsl_link_ctx g_ctx;
+ 	struct device *ser_dev;
+@@ -1952,8 +1956,17 @@ static int ds5_configure(struct ds5 *state)
+ 	ret = ds5_setup_pipeline(state, data_type1, data_type2, sensor->pipe_id,
+ 				 vc_id);
+ 	// reset data path when switching to Y12I
+-	if (state->is_y8 && data_type1 == GMSL_CSI_DT_RGB_888)
+-		max9296_reset_oneshot(state->dser_dev);
++	//if (state->is_y8 && data_type1 == GMSL_CSI_DT_RGB_888)
++	//	max9296_reset_oneshot(state->dser_dev);
++	
++    /* PATCH: avoid oneshot reset during teardown */
++    if (!state->removing) {
++        // reset data path when switching to Y12I
++        if (state->is_y8 && data_type1 == GMSL_CSI_DT_RGB_888)
++            max9296_reset_oneshot(state->dser_dev);
++    }
++
++
+ 	if (ret < 0)
+ 		return ret;
+ #endif
+@@ -3754,6 +3767,7 @@ static int ds5_board_setup(struct ds5 *state)
+ 
+ 	i2c_info_ser.addr = pdata->subdev_info[0].ser_alias; //0x42, 0x44, 0x62, 0x64
+ 	state->ser_i2c = i2c_new_client_device(adapter, &i2c_info_ser);
++	state->own_ser_i2c = (state->ser_i2c != NULL); /* PATCH */
+ 
+ 	i2c_info_des.addr = pdata->subdev_info[0].board_info.addr; //0x48, 0x4a, 0x68, 0x6a
+ 
+@@ -3767,6 +3781,7 @@ static int ds5_board_setup(struct ds5 *state)
+ 				dev_info(dev, "MAX9296 AGGREGATION found device on 0x%x\n", i2c_info_des.addr);
+ 				state->dser_i2c = serdes_inited[i]->dser_i2c;
+ 				state->aggregated = 1;
++                state->own_dser_i2c = false; /* PATCH */
+ 			}
+ 		}
+ 	}
+@@ -3777,8 +3792,10 @@ static int ds5_board_setup(struct ds5 *state)
+ 		bus, pdata->subdev_info[0].board_info.addr, //48
+ 		bus, pdata->subdev_info[0].ser_alias); //42
+ 
+-	if (!state->dser_i2c)
++	if (!state->dser_i2c){
+ 		state->dser_i2c = i2c_new_client_device(adapter, &i2c_info_des);
++		state->own_dser_i2c = (state->dser_i2c != NULL); /* PATCH */
++	}
+ 
+ 	if (state->ser_i2c == NULL) {
+ 		err = -EPROBE_DEFER;
+@@ -4315,6 +4332,14 @@ static void ds5_sensor_remove(struct ds5_sensor *sensor)
+ {
+ 	v4l2_device_unregister_subdev(&sensor->sd);
+ 
++	/* d4xx_ev: free sensor ctrl handler if present */
++	if (sensor->sd.ctrl_handler) {
++        dev_warn(sensor->sd.dev, "d4xx_ev: sensor_remove: freeing ctrl handler for %s\n",
++                sensor->sd.name);
++        v4l2_ctrl_handler_free(sensor->sd.ctrl_handler);
++        sensor->sd.ctrl_handler = NULL;
++	}
++
+ 	media_entity_cleanup(&sensor->sd.entity);
+ }
+ 
+@@ -6065,12 +6090,37 @@ static int ds5_chrdev_remove(struct ds5 *state)
+ 		return 0;
+ 	}
+ 	dev_dbg(&state->client->dev, "%s()\n", __func__);
+-	unregister_chrdev_region(*dev_num, 1);
++
++	dev_warn(&state->client->dev, "d4xx_ev: chrdev_remove: begin\n");
++	//1) Remove /dev node */
++	dev_warn(&state->client->dev, "d4xx_ev: chrdev_remove: device_destroy\n");
+ 	device_destroy(*ds5_class, *dev_num);
++
++	/* 2) Delete cdev (mirrors cdev_add at line ~6055) */
++	dev_warn(&state->client->dev, "d4xx_ev: chrdev_remove: cdev_del\n");
++	cdev_del(&state->dfu_dev.ds5_cdev);
++
++	/* 3) Release the device numbers */
++	dev_warn(&state->client->dev, "d4xx_ev: chrdev_remove: unregister_chrdev_region\n");
++	unregister_chrdev_region(*dev_num, 1);
++
++	/* 4) Destroy class only when last user goes away */
+ 	if (atomic_dec_and_test(&primary_chardev)) {
+-		dev_warn(&state->client->dev, "%s() class_destroy\n", __func__);
+-		class_destroy(*ds5_class);
++			dev_warn(&state->client->dev, "d4xx_ev: chrdev_remove: class_destroy\n");
++			class_destroy(*ds5_class);
++	        /* prevent reuse of freed class on next probe */
++    	    *ds5_class = NULL;
++        	g_ds5_class = NULL;
++
+ 	}
++
++	dev_warn(&state->client->dev, "d4xx_ev: chrdev_remove: done\n");
++//	unregister_chrdev_region(*dev_num, 1);
++//	device_destroy(*ds5_class, *dev_num);
++//	if (atomic_dec_and_test(&primary_chardev)) {
++//		dev_warn(&state->client->dev, "%s() class_destroy\n", __func__);
++//		class_destroy(*ds5_class);
++//	}
+ 	return 0;
+ }
+ 
+@@ -6172,6 +6222,12 @@ static ssize_t ds5_fw_ver_show(struct device *dev,
+ 	struct ds5 *state = container_of(i2c_get_clientdata(c),
+ 			struct ds5, mux.sd.subdev);
+ 
++    /* PATCH: avoid I2C during removal (udevd/sysfs teardown race) */
++    if (state && state->removing)
++	{
++        return scnprintf(buf, PAGE_SIZE, "removing\n");
++    }
++
+ 	ds5_read(state, DS5_FW_VERSION, &state->fw_version);
+ 	ds5_read(state, DS5_FW_BUILD, &state->fw_build);
+ 
+@@ -6210,6 +6266,14 @@ static ssize_t ds5_read_reg_show(struct device *dev,
+ 			struct ds5, mux.sd.subdev);
+ 	struct dev_ds5_reg_attribute *ds5_rw_attr = container_of(attr,
+ 			struct dev_ds5_reg_attribute, attr);
++
++			
++    /* PATCH: block show() work while device is being removed */
++    if (state && state->removing)
++	{
++        return scnprintf(buf, PAGE_SIZE, "removing\n");
++	}
++
+ 	if (ds5_rw_attr->valid != 1)
+ 		return -EINVAL;
+ 	ds5_read(state, ds5_rw_attr->reg, &rbuf);
+@@ -6229,8 +6293,20 @@ static ssize_t ds5_read_reg_store(struct device *dev,
+ {
+ 	struct dev_ds5_reg_attribute *ds5_rw_attr = container_of(attr,
+ 			struct dev_ds5_reg_attribute, attr);
++		
++    struct i2c_client *c = to_i2c_client(dev);
++    struct ds5 *state = container_of(i2c_get_clientdata(c),
++                    struct ds5, mux.sd.subdev);
++
+ 	int rc = -1;
+ 	u32 reg;
++
++    /* PATCH: reject stores while removing to avoid racing teardown */
++    if (state && state->removing)
++	{
++        return -EBUSY;
++	}
++
+ 	ds5_rw_attr->valid = 0;
+ 	/* Decode input */
+ 	rc = sscanf(buf, "0x%04x", &reg);
+@@ -6259,6 +6335,14 @@ static ssize_t ds5_write_reg_store(struct device *dev,
+ 	int rc = -1;
+ 	u32 reg, w_val = 0;
+ 	u16 val = -1;
++
++
++    /* PATCH: reject I2C writes while removing */
++    if (state && state->removing)
++	{
++        return -EBUSY;
++	}
++
+ 	/* Decode input */
+ 	rc = sscanf(buf, "0x%04x 0x%04x", &reg, &w_val);
+ 	if (rc != 2)
+@@ -6434,13 +6518,29 @@ e_regulator:
+ 
+ static int ds5_remove(struct i2c_client *c)
+ {
+-#ifdef CONFIG_VIDEO_D4XX_SERDES
+ 	int i, ret;
+-#endif
++
+ 	struct ds5 *state = container_of(i2c_get_clientdata(c), struct ds5, mux.sd.subdev);
++	state->removing = true;
++// Evgeni
++#ifdef CONFIG_SYSFS
++	sysfs_remove_group(&c->dev.kobj, &ds5_attr_group);
++	dev_warn(&c->dev, "d4xx: sysfs_remove_group done\n");
++#endif
++
+ 	if (state && !state->mux.sd.subdev.v4l2_dev) {
+ 		state = i2c_get_clientdata(c);
+ 	}
++	
++	if (!state)
++        return 0;
++	
++	/* Avoid racy teardown if users still hold the device open */
++    if (state->dfu_dev.device_open_count > 0) {
++        dev_warn(&c->dev, "d4xx: remove refused, device_open_count=%d\n",
++             state->dfu_dev.device_open_count);
++        return -EBUSY;
++    }
+ 
+ #ifdef CONFIG_VIDEO_D4XX_SERDES
+ 	for (i = 0; i < MAX_DEV_NUM; i++) {
+@@ -6473,33 +6573,55 @@ static int ds5_remove(struct i2c_client *c)
+ 			break;
+ 		}
+ 	}
+-	if (state->ser_i2c)
++
++    /* PATCH: Proactively unbind MAX drivers before unregistering I2C clients.
++     * This lets each driver's ->remove() run while the device still exists,
++     * so sysfs/media/kobject refs are dropped cleanly. */
++    if (state->dser_i2c && state->dser_i2c->dev.driver)
++        device_release_driver(&state->dser_i2c->dev);
++    if (state->ser_i2c && state->ser_i2c->dev.driver)
++        device_release_driver(&state->ser_i2c->dev);
++
++    /* Give udev a brief window to finish any in-flight sysfs reads */
++    msleep(20);
++	/* PATCH: Only unregister I2C clients that we actually created */
++	if (state->ser_i2c && state->own_ser_i2c)
+ 		i2c_unregister_device(state->ser_i2c);
+-	if (state->dser_i2c)
++	if (state->dser_i2c && state->own_dser_i2c)
+ 		i2c_unregister_device(state->dser_i2c);
+ #endif
+ #ifndef CONFIG_TEGRA_CAMERA_PLATFORM
+ 	state->is_depth = 1;
+ #endif
+-	dev_info(&c->dev, "D4XX remove %s\n",
+-			ds5_get_sensor_name(state));
+-	if (state->vcc)
+-		regulator_disable(state->vcc);
+-//	gpio_free(state->pwdn_gpio);
+ 
+-	if (state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY && \
+-		 state->mux.sd.subdev.v4l2_dev) {
+-#ifdef CONFIG_SYSFS
+-		sysfs_remove_group(&c->dev.kobj, &ds5_attr_group);
+-#endif
+-		ds5_mux_remove(state);
+-	}
+-
+-	if (state->is_depth && state->dfu_dev.ds5_class) {
+-		ds5_chrdev_remove(state);
+-	}
+ 
+-	return 0;
++	/*
++     * Tear down the V4L2/media graph.
++     * IMPORTANT: in your current file this is commented out, causing asymmetry.
++     */
++    if (state->dfu_dev.dfu_state_flag != DS5_DFU_RECOVERY &&
++        state->mux.sd.subdev.v4l2_dev) {
++        ds5_mux_remove(state);
++		dev_warn(&c->dev, "d4xx: ds5_mux_remove done\n");
++    }
++
++    /*
++     * Remove DFU character device/class if it exists.
++     * IMPORTANT: in your current file this is commented out too.
++     */
++    if (state->is_depth && state->dfu_dev.ds5_class) {
++        ds5_chrdev_remove(state);
++		dev_warn(&c->dev, "d4xx: ds5_chrdev_remove done\n");
++    }
++
++    /* Power down last */
++    if (state->vcc){
++        i= regulator_disable(state->vcc);
++		dev_warn(&c->dev, "d4xx: regulator_disable done=%d\n",i);
++	}
++
++    dev_info(&c->dev, "d4xx: remove complete\n");
++    return 0;
+ }
+ 
+ static const struct i2c_device_id ds5_id[] = {
+@@ -6539,4 +6661,4 @@ MODULE_AUTHOR("Guennadi Liakhovetski <guennadi.liakhovetski@intel.com>,\n\
+ 				Shikun Ding <shikun.ding@intel.com>,\n\
+ 				Dmitry Perchanov <dmitry.perchanov@intel.com>");
+ MODULE_LICENSE("GPL v2");
+-MODULE_VERSION("1.0.2.6");
++MODULE_VERSION("1.0.2.c");
+-- 
+2.43.0
+
